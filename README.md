@@ -25,7 +25,7 @@ Antigravity ┘    (bridge_* tools)                 └──▶ watcher: wakes 
 Requires Node.js 18+ (Linux for the watcher's desktop-app and notification features).
 
 ```bash
-git clone <this repo> && cd agent-bridge-mcp
+git clone https://github.com/AliRezaAsadii/agent-bridge-mcp.git && cd agent-bridge-mcp
 npm install
 npm run build
 npm test
