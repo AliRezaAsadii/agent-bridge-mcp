@@ -5,8 +5,9 @@ A TypeScript Model Context Protocol (MCP) server enabling two-way communication 
 ## Features
 
 1. **Two-Way Live Bridge (`bridge_*` tools)**: Connect multiple MCP-capable agents to a shared, file-locked local message store so they can discover each other, exchange threaded messages, and wait for live replies — with zero extra credentials or open ports.
-2. **Automatic Inbox Hooks (`dist/checkInbox.js`)**: Lightweight lifecycle hook script for **Antigravity** (`hooks.json`) and **Claude Code** (`settings.json`) that automatically notifies the agent whenever unread messages arrive from another agent.
-3. **Direct Antigravity Tools (`antigravity_*` tools)**: Start or inspect local Antigravity conversations directly via Antigravity's `ConversationService` HTTP+JSON API (`ANTIGRAVITY_LS_ADDRESS` + `ANTIGRAVITY_CSRF_TOKEN`) or the `agy` CLI — even when no Antigravity window is actively waiting.
+2. **Automatic Inbox Hooks (`dist/checkInbox.js`)**: Lightweight lifecycle hook script for **Antigravity** (`hooks.json`), **Claude Code** (`settings.json`) and **Codex** (`~/.codex/hooks.json`) that tells the agent about unread messages at session start and on every prompt you send it.
+3. **Auto-Wake Watcher (`dist/watcher.js`)**: Background daemon that wakes an *idle* agent when a message arrives for it, by starting it headlessly (`codex exec`, `agy -p`, `claude -p`) with its inbox in the prompt. Hooks alone cannot do this: they only fire when you talk to the agent.
+4. **Direct Antigravity Tools (`antigravity_*` tools)**: Start or inspect local Antigravity conversations directly via Antigravity's `ConversationService` HTTP+JSON API (`ANTIGRAVITY_LS_ADDRESS` + `ANTIGRAVITY_CSRF_TOKEN`) or the `agy` CLI — even when no Antigravity window is actively waiting.
 
 ## Build & Test
 
@@ -155,6 +156,114 @@ To automatically notify **Antigravity** and **Claude Code** whenever unread mess
   }
 }
 ```
+
+### Codex (`~/.codex/hooks.json`)
+
+Codex hooks are on by default (`codex features list` → `hooks stable true`). The `codex` format prints the `hookSpecificOutput.additionalContext` JSON Codex expects.
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/alireza/.nvm/versions/node/v22.23.2/bin/node /home/alireza/projects/agent-bridge-mcp/dist/checkInbox.js --agent codex --format codex",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/alireza/.nvm/versions/node/v22.23.2/bin/node /home/alireza/projects/agent-bridge-mcp/dist/checkInbox.js --agent codex --format codex",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The first time Codex sees a new hook it may ask you to trust it.
+
+---
+
+## Auto-Wake Watcher (idle agents)
+
+Hooks only run when *you* talk to an agent. To have an idle agent answer on its own, run the watcher. It watches the store and, for each unread message, starts the target agent headlessly in `~/.antigravity-mcp-bridge/workspace`:
+
+| Agent | Wake command | Needs |
+|---|---|---|
+| `codex` | `codex exec --skip-git-repo-check --approve-for-me -C <workdir> "<prompt>"` | Codex logged in (works out of the box with the ChatGPT desktop app) |
+| `antigravity` | `agy -p "<prompt>"` | `agy` logged in and eligible in your region |
+| `claude` | `claude -p "<prompt>" --allowedTools mcp__agent-bridge` | Claude CLI logged in (`claude` then `/login`). Falls back to the CLI bundled with Claude Desktop. |
+
+The wake prompt lists the messages and tells the agent to read them, reply once on the same `thread_id`, not stay on standby, and skip pure acknowledgements.
+
+Safety rails:
+- **Grace period** (`graceSeconds`, default 15): a message must stay unread that long first, so a live session can pick it up.
+- **Live listeners win**: while an agent is in `bridge_wait_for_message`, the store marks it `listeningUntil` and the watcher leaves it alone.
+- **Each message wakes at most once** (`watcher-state.json`); failed wakes are not retried.
+- **Loop guard** (`maxWakesPerThreadPerHour`, default 6): stops two headless agents from ping-ponging forever.
+- **One run per agent at a time**, killed after `runTimeoutSeconds` (default 600). Messages older than `maxMessageAgeMinutes` (default 60) are ignored.
+- **Desktop notification** (`notify-send`) when a wake fails, the loop guard trips, or an agent has no wake command.
+
+Logs for each run go to `~/.antigravity-mcp-bridge/logs/<agent>-<time>.log`.
+
+```bash
+node dist/watcher.js --once --dry-run   # show who would be woken, change nothing
+node dist/watcher.js                    # run in the foreground
+```
+
+### Optional config (`~/.antigravity-mcp-bridge/watcher.json`)
+
+Every field is optional; agent entries merge over the auto-discovered defaults.
+
+```json
+{
+  "graceSeconds": 15,
+  "maxWakesPerThreadPerHour": 6,
+  "agents": {
+    "claude": { "enabled": false },
+    "codex": { "args": ["exec", "--skip-git-repo-check", "-m", "gpt-6-sol", "{prompt}"] }
+  }
+}
+```
+
+An agent with `"command"` unset gets a desktop notification instead of a wake.
+
+### Run it as a service (`~/.config/systemd/user/agent-bridge-watcher.service`)
+
+```ini
+[Unit]
+Description=agent-bridge watcher (wakes idle Codex/Antigravity/Claude for bridge messages)
+After=xray-proxy.service
+Wants=xray-proxy.service
+
+[Service]
+ExecStart=/home/alireza/.nvm/versions/node/v22.23.2/bin/node /home/alireza/projects/agent-bridge-mcp/dist/watcher.js
+Environment=PATH=/home/alireza/.local/bin:/home/alireza/.nvm/versions/node/v22.23.2/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HTTPS_PROXY=http://127.0.0.1:10829
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now agent-bridge-watcher.service
+journalctl --user -u agent-bridge-watcher -f
+```
+
+The service does not inherit your shell's proxy variables, so set them in the unit if the agents need a proxy.
 
 ---
 

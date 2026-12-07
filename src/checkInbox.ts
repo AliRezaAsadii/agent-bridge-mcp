@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import { BridgeStore } from "./bridgeStore.js";
 
-type OutputFormat = "antigravity" | "claude" | "plain";
+type OutputFormat = "antigravity" | "claude" | "codex" | "plain";
 
 function parseArgs(argv: string[]): { agent: string; format: OutputFormat } {
   let agent = process.env.MCP_AGENT_NAME?.trim() || "antigravity";
@@ -14,7 +14,7 @@ function parseArgs(argv: string[]): { agent: string; format: OutputFormat } {
       agent = argv[++i];
     } else if (arg === "--format" && argv[i + 1]) {
       const f = argv[++i];
-      if (f === "antigravity" || f === "claude" || f === "plain") {
+      if (f === "antigravity" || f === "claude" || f === "codex" || f === "plain") {
         format = f;
       }
     }
@@ -35,7 +35,8 @@ function readStdinJson(): Record<string, unknown> | null {
 
 function main() {
   const { agent, format } = parseArgs(process.argv.slice(2));
-  const stdinPayload = format === "antigravity" ? readStdinJson() : null;
+  const stdinPayload =
+    format === "antigravity" || format === "codex" ? readStdinJson() : null;
 
   // For Antigravity PreInvocation hooks, only inject on the first invocation of a turn
   // so intermediate tool loops do not receive duplicate inbox reminders.
@@ -56,13 +57,7 @@ function main() {
     return;
   }
 
-  const unread = store.readMessages({
-    agent,
-    unreadOnly: true,
-    includeSent: false,
-    markAsRead: false,
-    limit: 10,
-  });
+  const { messages: unread } = store.peekUnread(agent, 10);
 
   if (unread.length === 0) {
     if (format === "antigravity") process.stdout.write("{}\n");
@@ -91,6 +86,14 @@ function main() {
         },
       ],
     };
+    process.stdout.write(`${JSON.stringify(out)}\n`);
+  } else if (format === "codex") {
+    // Codex hooks.json contract (SessionStart / UserPromptSubmit)
+    const event =
+      typeof stdinPayload?.hook_event_name === "string"
+        ? stdinPayload.hook_event_name
+        : "UserPromptSubmit";
+    const out = { hookSpecificOutput: { hookEventName: event, additionalContext: notice } };
     process.stdout.write(`${JSON.stringify(out)}\n`);
   } else {
     process.stdout.write(`${notice}\n`);

@@ -93,6 +93,67 @@ async function runTests() {
     );
     console.log("✓ checkInbox hook detected unread message (Antigravity JSON contract)");
 
+    const codexHookOut = execFileSync(
+      process.execPath,
+      [path.resolve("dist/checkInbox.js"), "--agent", "antigravity", "--format", "codex"],
+      {
+        env: { ...process.env, BRIDGE_STORE_PATH: storePath },
+        input: JSON.stringify({ hook_event_name: "SessionStart" }),
+        encoding: "utf8",
+      },
+    );
+    const codexHookJson = JSON.parse(codexHookOut) as {
+      hookSpecificOutput?: { hookEventName?: string; additionalContext?: string };
+    };
+    assert.equal(codexHookJson.hookSpecificOutput?.hookEventName, "SessionStart");
+    assert.match(codexHookJson.hookSpecificOutput?.additionalContext ?? "", /from "claude"/);
+    console.log("✓ checkInbox hook emits Codex hookSpecificOutput JSON contract");
+
+    // 4b. Watcher wakes the idle agent with its inbox in the prompt
+    const wakeOut = path.join(tmpDir, "wake-prompt.txt");
+    const watcherConfig = path.join(tmpDir, "watcher.json");
+    fs.writeFileSync(
+      watcherConfig,
+      JSON.stringify({
+        graceSeconds: 0,
+        maxWakesPerThreadPerHour: 1,
+        notify: false,
+        workdir: path.join(tmpDir, "workspace"),
+        agents: {
+          codex: { enabled: false },
+          claude: { enabled: false },
+          antigravity: {
+            command: process.execPath,
+            args: [
+              "-e",
+              "require('fs').writeFileSync(process.env.WAKE_OUT, process.argv[1])",
+              "{prompt}",
+            ],
+          },
+        },
+      }),
+    );
+    const runWatcherOnce = () =>
+      execFileSync(process.execPath, [path.resolve("dist/watcher.js"), "--once", "--config", watcherConfig], {
+        env: { ...process.env, BRIDGE_STORE_PATH: storePath, WAKE_OUT: wakeOut },
+        encoding: "utf8",
+      });
+    runWatcherOnce();
+    assert.match(fs.readFileSync(wakeOut, "utf8"), /Salam Antigravity! Ready to review the API\?/);
+    console.log("✓ watcher woke idle antigravity with the unread message in its prompt");
+
+    // Same message must not wake it twice, and a second message on the same
+    // thread is held back by the per-thread loop guard (limit 1/hour here).
+    fs.rmSync(wakeOut);
+    await claude.client.callTool({
+      name: "bridge_send_message",
+      arguments: { to: "antigravity", thread_id: sentMsg.threadId, content: "Ping again" },
+    });
+    const guardLog = runWatcherOnce();
+    assert.ok(!fs.existsSync(wakeOut), "watcher should not wake again within the loop guard");
+    assert.match(guardLog, /loop guard/);
+    console.log("✓ watcher dedupes dispatched messages and enforces the loop guard");
+
     // 5. Antigravity reads the message
     const readRes = parseToolJson(
       await agy.client.callTool({
@@ -100,8 +161,8 @@ async function runTests() {
         arguments: { unread_only: true },
       }),
     );
-    assert.equal(readRes.count, 1);
-    console.log("✓ Antigravity read unread message from Claude");
+    assert.equal(readRes.count, 2);
+    console.log("✓ Antigravity read unread messages from Claude (hooks and watcher left them unread)");
 
     // 5. Claude starts waiting concurrently while Antigravity replies
     const waitPromise = claude.client.callTool({
@@ -113,6 +174,11 @@ async function runTests() {
     });
 
     await new Promise((r) => setTimeout(r, 250));
+
+    const storeWhileWaiting = JSON.parse(fs.readFileSync(storePath, "utf8")) as {
+      agents: Record<string, { listeningUntil?: string }>;
+    };
+    assert.ok(storeWhileWaiting.agents.claude.listeningUntil, "waiting agent should be marked listening");
 
     await agy.client.callTool({
       name: "bridge_send_message",

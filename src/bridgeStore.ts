@@ -9,6 +9,8 @@ export interface AgentInfo {
   capabilities?: string[];
   registeredAt: string;
   lastSeenAt: string;
+  /** Set while the agent is blocked in bridge_wait_for_message (ISO deadline). */
+  listeningUntil?: string;
 }
 
 export interface BridgeMessage {
@@ -266,6 +268,41 @@ export class BridgeStore {
     });
   }
 
+  /**
+   * Read-only view of an agent's unread inbox: does not mark messages as read
+   * and does not touch lastSeenAt, so hooks and the watcher never write the store.
+   */
+  public peekUnread(agent: string, limit = 50): { agent?: AgentInfo; messages: BridgeMessage[] } {
+    const name = agent.trim();
+    if (!name) throw new Error("'agent' name cannot be empty.");
+
+    return this.withLock((state) => {
+      const messages = state.messages
+        .filter(
+          (m) =>
+            (m.to === name || m.to === "*") && m.from !== name && !m.readBy.includes(name),
+        )
+        .slice(-Math.max(1, limit))
+        .map((m) => ({ ...m, readBy: [...m.readBy] }));
+      const info = state.agents[name];
+      return { result: { agent: info ? { ...info } : undefined, messages }, dirty: false };
+    });
+  }
+
+  private setListening(agent: string, until: string | undefined): void {
+    try {
+      this.withLock((state) => {
+        const info = state.agents[agent];
+        if (!info) return { result: undefined, dirty: false };
+        if (until) info.listeningUntil = until;
+        else delete info.listeningUntil;
+        return { result: undefined, dirty: true };
+      });
+    } catch {
+      // Listening state is advisory only
+    }
+  }
+
   public async waitForMessage(params: {
     agent: string;
     from?: string;
@@ -294,6 +331,21 @@ export class BridgeStore {
     this.ensureDir();
     const dir = path.dirname(this.storePath);
 
+    // Tell the watcher a live session is already listening, so it does not
+    // start a second headless copy of this agent for the same messages.
+    this.setListening(params.agent, new Date(deadline).toISOString());
+    try {
+      return await this.waitLoop(check, dir, deadline);
+    } finally {
+      this.setListening(params.agent, undefined);
+    }
+  }
+
+  private async waitLoop(
+    check: () => BridgeMessage[],
+    dir: string,
+    deadline: number,
+  ): Promise<{ messages: BridgeMessage[]; timedOut: boolean }> {
     while (Date.now() < deadline) {
       const remaining = deadline - Date.now();
       const waitChunk = Math.min(remaining, 500);
