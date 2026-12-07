@@ -292,3 +292,7 @@ npm run build && npm test
 ```
 
 The test runs entirely in a temporary store and never wakes real agents.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
