@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -73,7 +74,26 @@ async function runTests() {
     assert.equal(sentMsg.to, "antigravity");
     console.log(`✓ Claude sent message (${sentMsg.id}) on thread ${sentMsg.threadId}`);
 
-    // 4. Antigravity reads the message
+    // 4. Verify checkInbox hook helper detects unread message without marking it read
+    const hookOut = execFileSync(
+      process.execPath,
+      [path.resolve("dist/checkInbox.js"), "--agent", "antigravity", "--format", "antigravity"],
+      {
+        env: { ...process.env, BRIDGE_STORE_PATH: storePath },
+        input: JSON.stringify({ hookEventName: "PreInvocation", invocationNum: 1 }),
+        encoding: "utf8",
+      },
+    );
+    const hookJson = JSON.parse(hookOut) as {
+      injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }>;
+    };
+    assert.ok(
+      hookJson.injectSteps?.[0]?.systemMessage?.systemMessage?.includes("claude"),
+      `Expected inbox hook to mention sender claude, got: ${hookOut}`,
+    );
+    console.log("✓ checkInbox hook detected unread message (Antigravity JSON contract)");
+
+    // 5. Antigravity reads the message
     const readRes = parseToolJson(
       await agy.client.callTool({
         name: "bridge_read_messages",
