@@ -123,6 +123,7 @@ async function runTests() {
           codex: { enabled: false },
           claude: { enabled: false },
           antigravity: {
+            desktopApp: false,
             command: process.execPath,
             args: [
               "-e",

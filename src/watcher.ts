@@ -3,6 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { AntigravityClient } from "./antigravityClient.js";
 import { BridgeStore, type BridgeMessage } from "./bridgeStore.js";
 
 /**
@@ -11,7 +12,8 @@ import { BridgeStore, type BridgeMessage } from "./bridgeStore.js";
  * Hooks only fire when the user talks to an agent, so an idle Codex/Antigravity/Claude
  * never sees bridge messages on its own. This daemon watches the shared store and, for
  * each unread message, starts the target agent headlessly (`codex exec`, `agy -p`,
- * `claude -p`) with a prompt telling it to read and answer its inbox.
+ * `claude -p`) with a prompt telling it to read and answer its inbox. Antigravity is
+ * woken through the running desktop app's ConversationService when it is open.
  */
 
 interface AgentWakeConfig {
@@ -20,6 +22,10 @@ interface AgentWakeConfig {
   command?: string;
   /** Arguments; the literal "{prompt}" is replaced by the wake prompt. */
   args?: string[];
+  /** Antigravity only: start a conversation in the running desktop app before trying `command`. */
+  desktopApp?: boolean;
+  /** Model alias for desktop-app conversations (default "flash"). */
+  model?: string;
 }
 
 interface WatcherConfig {
@@ -113,7 +119,7 @@ function defaultAgents(workdir: string): Record<string, AgentWakeConfig> {
       command: codex,
       args: ["exec", "--skip-git-repo-check", "--approve-for-me", "-C", workdir, "{prompt}"],
     },
-    antigravity: { command: agy, args: ["-p", "{prompt}"] },
+    antigravity: { desktopApp: true, command: agy, args: ["-p", "{prompt}"] },
     claude: { command: claude, args: ["-p", "{prompt}", "--allowedTools", "mcp__agent-bridge"] },
   };
 }
@@ -273,21 +279,19 @@ class Watcher {
     if (allowed.length === 0) return undefined;
 
     const senders = [...new Set(allowed.map((m) => m.from))].join(", ");
-    if (!cfg.command) {
-      this.log(`no wake command for ${agent}; notifying only (${allowed.length} message(s) from ${senders})`);
-      this.notify(`agent-bridge: message for ${agent}`, `${allowed.length} unread from ${senders}. Open ${agent} to answer.`);
+    if (!cfg.command && !cfg.desktopApp) {
+      this.notifyOnly(agent, allowed.length, senders);
       return undefined;
     }
 
     const prompt = buildWakePrompt(agent, allowed);
-    const args = (cfg.args ?? ["{prompt}"]).map((a) => (a === "{prompt}" ? prompt : a));
     this.log(`waking ${agent} for ${allowed.length} message(s) from ${senders}`);
     if (this.dryRun) {
-      console.log(JSON.stringify({ agent, command: cfg.command, args }));
+      console.log(JSON.stringify({ agent, desktopApp: Boolean(cfg.desktopApp), command: cfg.command }));
       return undefined;
     }
 
-    const run = this.spawnAgent(agent, cfg.command, args).finally(() => {
+    const run = this.wake(agent, cfg, prompt, senders, allowed.length).finally(() => {
       this.running.delete(agent);
       // Messages may have arrived while the agent was busy
       void this.scan();
@@ -296,10 +300,69 @@ class Watcher {
     return run;
   }
 
+  private notifyOnly(agent: string, count: number, senders: string) {
+    this.log(`no way to wake ${agent}; notifying only (${count} message(s) from ${senders})`);
+    this.notify(`agent-bridge: message for ${agent}`, `${count} unread from ${senders}. Open ${agent} to answer.`);
+  }
+
+  private newLogPath(agent: string): string {
+    fs.mkdirSync(this.logDir, { recursive: true });
+    return path.join(this.logDir, `${agent}-${new Date().toISOString().replace(/[:.]/g, "-")}.log`);
+  }
+
+  private async wake(
+    agent: string,
+    cfg: AgentWakeConfig,
+    prompt: string,
+    senders: string,
+    count: number,
+  ): Promise<void> {
+    if (cfg.desktopApp) {
+      const client = new AntigravityClient();
+      if (await client.resolveConversationService(true)) {
+        return this.wakeDesktopApp(agent, client, cfg, prompt, senders);
+      }
+      this.log(`${agent} desktop app is not running; falling back to its CLI`);
+    }
+    if (!cfg.command) {
+      this.notifyOnly(agent, count, senders);
+      return;
+    }
+    const args = (cfg.args ?? ["{prompt}"]).map((a) => (a === "{prompt}" ? prompt : a));
+    return this.spawnAgent(agent, cfg.command, args);
+  }
+
+  private async wakeDesktopApp(
+    agent: string,
+    client: AntigravityClient,
+    cfg: AgentWakeConfig,
+    prompt: string,
+    senders: string,
+  ): Promise<void> {
+    const logPath = this.newLogPath(agent);
+    try {
+      const res = await client.ask({
+        prompt,
+        title: `agent-bridge: message from ${senders}`,
+        model: cfg.model,
+        tags: ["agent-bridge"],
+        wait: true,
+        timeoutSeconds: Math.min(this.config.runTimeoutSeconds, 600),
+      });
+      fs.writeFileSync(logPath, `${JSON.stringify(res, null, 2)}\n`);
+      const status = res.timedOut ? "still running at timeout" : "finished";
+      this.log(`${agent} ${status} in desktop app (conversation ${res.conversationId}); log: ${logPath}`);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      fs.writeFileSync(logPath, `${reason}\n`);
+      this.log(`${agent} desktop-app wake failed (${reason}); log: ${logPath}`);
+      this.notify(`agent-bridge: could not wake ${agent}`, `${reason}. See ${logPath}`);
+    }
+  }
+
   private spawnAgent(agent: string, command: string, args: string[]): Promise<void> {
     fs.mkdirSync(this.config.workdir, { recursive: true });
-    fs.mkdirSync(this.logDir, { recursive: true });
-    const logPath = path.join(this.logDir, `${agent}-${new Date().toISOString().replace(/[:.]/g, "-")}.log`);
+    const logPath = this.newLogPath(agent);
     const logStream = fs.createWriteStream(logPath);
 
     return new Promise<void>((resolve) => {
@@ -360,7 +423,11 @@ async function main() {
   const watcher = new Watcher(config, dryRun);
 
   const summary = Object.entries(config.agents)
-    .map(([n, a]) => `${n}=${a.enabled === false ? "off" : a.command ?? "notify-only"}`)
+    .map(([n, a]) => {
+      if (a.enabled === false) return `${n}=off`;
+      const via = [a.desktopApp ? "desktop-app" : undefined, a.command].filter(Boolean);
+      return `${n}=${via.length ? via.join(" | ") : "notify-only"}`;
+    })
     .join(", ");
   console.log(`[agent-bridge-watcher] store=${new BridgeStore().storePath} agents: ${summary}`);
 
