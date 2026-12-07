@@ -58,9 +58,19 @@ export class AntigravityClient {
   }
 
   public async findAgyCli(): Promise<string | null> {
-    if (this.agyCliHint && fs.existsSync(this.agyCliHint)) {
-      return this.agyCliHint;
+    const candidates = [
+      this.agyCliHint,
+      path.join(os.homedir(), ".local", "bin", "agy"),
+      path.join(os.homedir(), ".antigravity", "bin", "agy"),
+      "/usr/local/bin/agy",
+    ].filter((p): p is string => Boolean(p));
+
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
     }
+
     try {
       const { stdout } = await execFileAsync("which", ["agy"], { timeout: 2000 });
       const resolved = stdout.trim();
