@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { discoverLanguageServer } from "./antigravityDiscovery.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -33,20 +34,24 @@ export interface ConversationObject {
 
 export interface AntigravityStatus {
   conversationServiceConfigured: boolean;
+  /** "env" when set via ANTIGRAVITY_LS_ADDRESS, "desktop_app" when found from the running app. */
+  conversationServiceSource: "env" | "desktop_app" | null;
   lsAddress: string | null;
   agyCliPath: string | null;
   appDataDir: string;
 }
 
 export class AntigravityClient {
-  private readonly lsAddress: string | undefined;
-  private readonly csrfToken: string | undefined;
+  private lsAddress: string | undefined;
+  private csrfToken: string | undefined;
+  private readonly lsFromEnv: boolean;
   private readonly appDataDir: string;
   private readonly agyCliHint: string | undefined;
 
   constructor() {
     this.lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim() || undefined;
     this.csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim() || undefined;
+    this.lsFromEnv = Boolean(this.lsAddress && this.csrfToken);
     this.appDataDir =
       process.env.ANTIGRAVITY_APP_DATA_DIR?.trim() ||
       path.join(os.homedir(), ".gemini", "antigravity");
@@ -55,6 +60,19 @@ export class AntigravityClient {
 
   public isConversationServiceConfigured(): boolean {
     return Boolean(this.lsAddress && this.csrfToken);
+  }
+
+  /**
+   * Make ConversationService usable: explicit env vars win, otherwise look for a
+   * running Antigravity desktop app. Pass refresh to rediscover after the app restarts.
+   */
+  public async resolveConversationService(refresh = false): Promise<boolean> {
+    if (this.lsFromEnv) return true;
+    if (this.isConversationServiceConfigured() && !refresh) return true;
+    const endpoint = await discoverLanguageServer();
+    this.lsAddress = endpoint?.address;
+    this.csrfToken = endpoint?.csrfToken;
+    return Boolean(endpoint);
   }
 
   public async findAgyCli(): Promise<string | null> {
@@ -81,8 +99,10 @@ export class AntigravityClient {
   }
 
   public async getStatus(): Promise<AntigravityStatus> {
+    const configured = await this.resolveConversationService();
     return {
-      conversationServiceConfigured: this.isConversationServiceConfigured(),
+      conversationServiceConfigured: configured,
+      conversationServiceSource: configured ? (this.lsFromEnv ? "env" : "desktop_app") : null,
       lsAddress: this.lsAddress ?? null,
       agyCliPath: await this.findAgyCli(),
       appDataDir: this.appDataDir,
@@ -90,6 +110,17 @@ export class AntigravityClient {
   }
 
   private async callService<T>(method: string, body: Record<string, unknown>): Promise<T> {
+    await this.resolveConversationService();
+    try {
+      return await this.callServiceOnce<T>(method, body);
+    } catch (err) {
+      // The desktop app gets a new port and token on every launch
+      if (this.lsFromEnv || !(await this.resolveConversationService(true))) throw err;
+      return this.callServiceOnce<T>(method, body);
+    }
+  }
+
+  private async callServiceOnce<T>(method: string, body: Record<string, unknown>): Promise<T> {
     if (!this.lsAddress || !this.csrfToken) {
       throw new Error(
         "Antigravity ConversationService is not configured. Set ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN environment variables, or use the bridge_* tools for two-way agent chat.",
@@ -213,7 +244,7 @@ export class AntigravityClient {
     reply: string | null;
     timedOut: boolean;
   }> {
-    if (this.isConversationServiceConfigured()) {
+    if (await this.resolveConversationService()) {
       const conv = await this.createConversation({
         prompt: params.prompt,
         title: params.title ?? "External Agent Request",
@@ -285,7 +316,7 @@ export class AntigravityClient {
     }
 
     throw new Error(
-      "Neither Antigravity ConversationService (ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN) nor `agy` CLI is available. Use `bridge_send_message` + `bridge_wait_for_message` to talk with an open Antigravity session instead.",
+      "Neither Antigravity ConversationService (a running Antigravity desktop app, or ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN) nor `agy` CLI is available. Use `bridge_send_message` + `bridge_wait_for_message` to talk with an open Antigravity session instead.",
     );
   }
 }
